@@ -125,6 +125,83 @@ def test_public_request_stays_private_and_records_rights_gate(tmp_path, monkeypa
     assert not youtube.videos.return_value.update.called  # visibility is never changed by code
 
 
+def test_upload_receipt_reuse_requires_the_same_bytes(tmp_path, monkeypatch):
+    youtube = fake_youtube(monkeypatch)
+    video, _, _ = rendered_with_report(tmp_path, licensed=True)
+    publish = ["--no-banner", "publish", str(video)]
+    assert ultra(publish) == 0
+    receipt = video.with_suffix(".youtube.json")
+    original = receipt.read_bytes()
+    assert ultra(publish) == 0
+    video.write_bytes(b"replaced montage!")
+    assert ultra(publish) == 2
+    assert receipt.read_bytes() == original
+    youtube.videos.return_value.insert.assert_called_once()
+
+
+@pytest.mark.parametrize("old", [{"video_id": "jNQXAC9IVRw", "url": "legacy"}, {}, []])
+def test_upload_receipt_without_binding_is_preserved(tmp_path, monkeypatch, old):
+    youtube = fake_youtube(monkeypatch)
+    video, _, _ = rendered_with_report(tmp_path, licensed=True)
+    receipt = video.with_suffix(".youtube.json")
+    catalogue.save(receipt, old)
+    assert ultra(["--no-banner", "publish", str(video)]) == 2
+    assert catalogue.read(receipt) == old
+    youtube.videos.assert_not_called()
+
+
+def test_upload_freezes_one_report_snapshot_before_dispatch(tmp_path, monkeypatch):
+    youtube = fake_youtube(monkeypatch)
+    video, _, state_dir = rendered_with_report(tmp_path, licensed=True)
+    report = video.parent / "rights_gate_report.json"
+    original_hash = catalogue.sha256(report)
+
+    def finish_upload():
+        report.write_bytes(report.read_bytes() + b"\n")
+        return None, {"id": "jNQXAC9IVRw"}
+
+    youtube.videos.return_value.insert.return_value.next_chunk.side_effect = finish_upload
+    assert ultra(["--no-banner", "publish", str(video)]) == 0
+    receipt = video.with_suffix(".youtube.json")
+    assert catalogue.read(receipt)["rights_report_sha256"] == original_hash
+    assert check(receipt, state_dir, "--studio", "no-claims", "--approve") == 2
+
+
+def test_upload_change_preserves_remote_id_but_blocks_approval_and_retry(tmp_path, monkeypatch):
+    youtube = fake_youtube(monkeypatch)
+    video, _, state_dir = rendered_with_report(tmp_path, licensed=True)
+
+    def finish_upload():
+        video.unlink()
+        return None, {"id": "jNQXAC9IVRw"}
+
+    youtube.videos.return_value.insert.return_value.next_chunk.side_effect = finish_upload
+    publish = ["--no-banner", "publish", str(video)]
+    assert ultra(publish) == 2
+    receipt = video.with_suffix(".youtube.json")
+    assert catalogue.read(receipt)["video_id"] == "jNQXAC9IVRw"
+    assert catalogue.read(receipt)["rights_gate"] == "MONTAGE_CHANGED_DURING_UPLOAD"
+    assert check(receipt, state_dir, "--studio", "no-claims", "--approve") == 2
+    video.write_bytes(b"simulated montage")
+    assert ultra(publish) == 2
+    youtube.videos.return_value.insert.assert_called_once()
+
+
+def test_upload_hashes_video_as_a_stream(tmp_path, monkeypatch):
+    fake_youtube(monkeypatch)
+    video, _, _ = rendered_with_report(tmp_path, licensed=True)
+    read_bytes = Path.read_bytes
+
+    def bounded_read(path):
+        assert path != video, "MP4 should never be loaded into a single bytes object"
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", bounded_read)
+    assert ultra(["--no-banner", "publish", str(video)]) == 0
+    receipt = catalogue.read(video.with_suffix(".youtube.json"))
+    assert receipt["montage_sha256"] == catalogue.sha256(video)
+
+
 def test_upload_without_rights_report_is_recorded_as_missing(tmp_path, monkeypatch):
     fake_youtube(monkeypatch)
     video = tmp_path / "loose.mp4"

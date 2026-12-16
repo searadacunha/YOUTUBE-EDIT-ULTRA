@@ -1,12 +1,14 @@
 """Explicit OAuth YouTube upload; no unapproved automatic publication."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
 import time
 from pathlib import Path
 
+from .catalogue import save, sha256
 from .media import UltraError
 
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
@@ -58,25 +60,30 @@ def client():
     return build("youtube", "v3", credentials=creds)
 
 
-def _digest(path: Path | None):
-    """Freeze the report seen at upload, so a later rewrite cannot unlock publication."""
+def _stamp(path: Path):
+    """Detect replacement, removal or in-place edits during a long upload."""
     try:
-        import hashlib
-        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-    except (OSError, TypeError):
+        stat = path.stat()
+    except OSError:
         return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def _gate_summary(report: Path | None, video: Path):
-    """Record the pre-montage rights decision with the upload; a missing report is never a pass."""
+def _gate_snapshot(report: Path | None, montage_sha256: str):
+    """Derive both the decision and the digest from the same pre-upload bytes."""
     try:
-        data = json.loads(Path(report).read_text(encoding="utf-8"))
+        raw = Path(report).read_bytes()
+    except (OSError, TypeError):
+        return "MISSING", None
+    digest = hashlib.sha256(raw).hexdigest()
+    try:
+        data = json.loads(raw.decode("utf-8"))
         summary = data["summary"]
-    except (OSError, TypeError, ValueError, KeyError):
-        return "MISSING"
-    if data.get("montage_sha256") != _digest(video):
-        return "NOT_BOUND_TO_THIS_MONTAGE"
-    return summary
+    except (TypeError, ValueError, KeyError):
+        return "MISSING", digest
+    if data.get("montage_sha256") != montage_sha256:
+        return "NOT_BOUND_TO_THIS_MONTAGE", digest
+    return summary, digest
 
 
 def upload(video: Path, *, title: str, description: str, tags: list[str],
@@ -91,11 +98,18 @@ def upload(video: Path, *, title: str, description: str, tags: list[str],
     if not video.is_file():
         raise UltraError(f"Vidéo manquante: {video}")
     state_path = state_path or video.with_suffix(".youtube.json")
-    if state_path.is_file():
-        state = json.loads(state_path.read_text())
-        if state.get("video_id"):
-            # Do not post duplicates after a successful upload.
-            return state
+    before = _stamp(video)
+    montage_sha256 = sha256(video)
+    if before is None or _stamp(video) != before:
+        raise UltraError("Montage modifié pendant le calcul du SHA-256.")
+    if state_path.exists():
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if not (isinstance(state, dict) and state.get("video_id") and state.get("url")
+                and state.get("montage_sha256") == montage_sha256):
+            raise UltraError(f"Reçu incompatible ou ancien {state_path}. Vérifier Studio et conserver "
+                             "le reçu. Utiliser un autre nom pour un nouveau montage.")
+        return state
+    gate, report_sha256 = _gate_snapshot(rights_report, montage_sha256)
     from googleapiclient.http import MediaFileUpload
     youtube = client()
     request = youtube.videos().insert(
@@ -122,24 +136,27 @@ def upload(video: Path, *, title: str, description: str, tags: list[str],
     vid = response.get("id")
     if not vid:
         raise UltraError("YouTube n'a pas renvoyé d'identifiant de vidéo")
+    unchanged = _stamp(video) == before
     state = {"video_id": vid, "url": f"https://www.youtube.com/watch?v={vid}",
              "studio_url": f"https://studio.youtube.com/video/{vid}/edit",
              "requested_privacy": privacy, "uploaded_privacy": actual_privacy,
              "copyright_check": "PENDING_STUDIO_REVIEW",
              "publication_requires_manual_approval": True,
-             "rights_report": str(rights_report) if rights_report and Path(rights_report).is_file() else None,
-             "rights_gate": _gate_summary(rights_report, video),
-             "rights_report_sha256": _digest(rights_report),
+             "montage_sha256": montage_sha256 if unchanged else None,
+             "rights_report": str(rights_report) if report_sha256 else None,
+             "rights_gate": gate if unchanged else "MONTAGE_CHANGED_DURING_UPLOAD",
+             "rights_report_sha256": report_sha256,
              "note": "Upload privé. Vérifier les restrictions Content ID et pays dans YouTube Studio, lancer 'ultra publication-check', puis publier manuellement."}
-    state_path.write_text(json.dumps(state, indent=2, ensure_ascii=False))
+    save(state_path, state)
+    if not unchanged:
+        raise UltraError(f"Montage modifié pendant l'envoi privé {vid}. Vérifier Studio et {state_path}.")
     if thumbnail and thumbnail.exists():
         try:
             from googleapiclient.http import MediaFileUpload
             youtube.thumbnails().set(videoId=vid,
                                      media_body=MediaFileUpload(str(thumbnail), mimetype="image/jpeg")).execute()
             state["thumbnail_uploaded"] = True
-            state_path.write_text(json.dumps(state, indent=2, ensure_ascii=False))
         except Exception as exc:
             state["thumbnail_error"] = str(exc)
-            state_path.write_text(json.dumps(state, indent=2, ensure_ascii=False))
+        save(state_path, state)
     return state

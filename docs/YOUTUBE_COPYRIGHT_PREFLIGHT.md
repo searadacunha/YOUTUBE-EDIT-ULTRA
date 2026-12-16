@@ -118,6 +118,14 @@ All new `ultra publish` and legacy `ultra create --publish` uploads are
 or `--publish public` was requested. The requested and actual privacy states,
 and the video URL, are saved in the local `*.youtube.json` upload receipt.
 
+New receipts also identify the MP4 by SHA-256. A retry reuses the recorded URL
+only for matching bytes. If the receipt is incomplete, predates this binding or
+names different bytes, check Studio and preserve the original receipt. Give a
+different edit a new output name. Avoid simultaneous uploads of the same file.
+The rights decision and report digest are captured together before transfer.
+If the file changes or disappears during transfer, the remote ID is retained
+for review, the command returns an error and manual approval stays blocked.
+
 1. Open `https://studio.youtube.com/` for the uploaded file.
 2. Wait until YouTube finishes copyright checks/processing, then inspect
    **Restrictions** and any specific countries affected. Check both the music
