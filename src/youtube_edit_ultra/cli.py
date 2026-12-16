@@ -351,7 +351,7 @@ def publish(args: argparse.Namespace) -> int:
 
 def publication_check(args: argparse.Namespace) -> int:
     """Record whether a private upload may be published by hand; never changes its visibility."""
-    from .catalogue import read as read_catalogue
+    from .catalogue import read as read_catalogue, save as save_receipt
     from .source_rights import gate as rights_gate, summary
     receipt_path = Path(args.receipt).expanduser().resolve()
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -410,7 +410,7 @@ def publication_check(args: argparse.Namespace) -> int:
         decision=decision, reasons=reasons, studio_result=args.studio, studio_result_source="user_declaration",
         approved=bool(args.approve), rights_gate=fresh, checked_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         note="Ce contrôle ne change jamais la visibilité ; publier à la main dans YouTube Studio.")
-    receipt_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
+    save_receipt(receipt_path, receipt)
     print(json.dumps(receipt["publication_check"], indent=2, ensure_ascii=False))
     return 0 if decision == "READY_FOR_MANUAL_PUBLICATION" else 2
 
